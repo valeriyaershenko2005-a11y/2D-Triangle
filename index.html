@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Triangle Notebook</title>
+<style>
+  :root { --paper:#fbfaf4; --grid:#cfe0f3; --ink:#2a2a38; --accent:#2f6fed; --danger:#d9534f; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:#e9e6dc; color:#222; overflow:hidden; }
+  #app { display:flex; flex-direction:column; height:100%; }
+  #toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 14px; background:#fff; border-bottom:1px solid #ddd; }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid #ccc; background:#f7f7f7; cursor:pointer; }
+  button:hover { background:#eee; }
+  button:disabled { opacity:.4; cursor:default; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.primary:hover { background:#2559c4; }
+  button.active { background:var(--danger); color:#fff; border-color:var(--danger); }
+  button.active-line { background:#1f9d55; color:#fff; border-color:#1f9d55; }
+  button.active-color { background:#7a3fd1; color:#fff; border-color:#7a3fd1; }
+  select { font:inherit; padding:7px 10px; border-radius:8px; border:1px solid #ccc; background:#fff; }
+  .sep { width:1px; height:26px; background:#ddd; margin:0 2px; }
+  #inkbox { display:flex; align-items:center; gap:5px; }
+  #inkbox .lbl { font-size:13px; color:#555; margin-right:2px; }
+  .swatch { width:22px; height:22px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 0 1px #bbb; cursor:pointer; padding:0; }
+  .swatch.selected { box-shadow:0 0 0 2px var(--accent); }
+  #customInk { width:30px; height:26px; padding:0; border:1px solid #ccc; border-radius:6px; background:#fff; cursor:pointer; }
+  #status { margin-left:auto; font-size:13px; color:#555; }
+  #main { flex:1; display:flex; min-height:0; position:relative; }
+  #canvas { flex:1; display:block; cursor:default; touch-action:none; min-width:0; }
+  #canvas.eraser { cursor:cell; }
+  #canvas.line { cursor:crosshair; }
+  #canvas.recolor { cursor:pointer; }
+  #history { width:270px; flex:none; background:#fff; border-left:1px solid #ddd; overflow-y:auto; padding:10px; display:none; }
+  #history.open { display:block; }
+  #history h3 { margin:4px 0 10px; font-size:14px; font-weight:600; color:#444; }
+  .hist-item { border:1px solid #ddd; border-radius:8px; padding:6px; margin-bottom:8px; cursor:pointer; background:#fafafa; }
+  .hist-item:hover { border-color:var(--accent); }
+  .hist-item.current { border-color:var(--accent); box-shadow:0 0 0 2px rgba(47,111,237,.25); }
+  .hist-item canvas { display:block; width:100%; background:var(--paper); border-radius:4px; }
+  .hist-item .meta { font-size:12px; color:#555; margin-top:4px; display:flex; justify-content:space-between; }
+  #hint { position:absolute; left:50%; top:12px; transform:translateX(-50%); background:rgba(255,255,255,.95); padding:6px 14px; border-radius:999px; font-size:13px; color:#444; pointer-events:none; box-shadow:0 1px 4px rgba(0,0,0,.15); display:none; }
+  #hint.show { display:block; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <button id="btnNew" class="primary" title="Shortcut: N">Draw</button>
+    <select id="size" title="Size of a new drawing">
+      <option value="random">random size</option>
+      <option value="small">small</option>
+      <option value="medium">medium</option>
+      <option value="big">big</option>
+    </select>
+    <button id="btnAdd" title="Shortcut: A">Add line(s)</button>
+    <button id="btnLine" title="Shortcut: L — click where the line starts, then where it ends">Draw a line</button>
+    <button id="btnEraser" title="Shortcut: E">Eraser</button>
+    <button id="btnRecolor" title="Shortcut: C — click a line to repaint it in the chosen ink">Recolor</button>
+    <span class="sep"></span>
+    <span id="inkbox" title="Ink colour used by Draw, Add line(s), Draw a line and Recolor">
+      <span class="lbl">Ink</span>
+      <input type="color" id="customInk" value="#2a2a38" title="Any colour (opens the colour wheel)">
+    </span>
+    <span class="sep"></span>
+    <button id="btnBack" title="Shortcut: Ctrl+Z">&larr; Go back</button>
+    <button id="btnFwd" title="Shortcut: Ctrl+Y">Go further &rarr;</button>
+    <button id="btnHistory" title="Shortcut: H">History</button>
+    <span id="status"></span>
+  </div>
+  <div id="main">
+    <canvas id="canvas"></canvas>
+    <div id="hint"></div>
+    <aside id="history"></aside>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* =====================================================================
+   GEOMETRY
+   Coordinates are in notebook squares (1 unit = 1 square). Points that
+   sit on grid intersections have integer coordinates; points created by
+   splitting a side or by crossing lines may have fractional coordinates.
+   ===================================================================== */
+const CELL = 24;                   // pixels per notebook square
+const EPS  = 1e-7;
+const grid = { w: 40, h: 30 };     // page size in squares (updated on resize)
+const INK  = '#2a2a38';            // default ink: black
+let inkColor = INK;                // ink currently chosen in the toolbar
+
+const cross  = (ax, ay, bx, by) => ax * by - ay * bx;
+const samePt = (p, q) => Math.abs(p.x - q.x) < 1e-6 && Math.abs(p.y - q.y) < 1e-6;
+const dist   = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+
+function orient(p, q, r) {          // 1 / -1 / 0 (collinear)
+  const v = cross(q.x - p.x, q.y - p.y, r.x - p.x, r.y - p.y);
+  return v > EPS ? 1 : v < -EPS ? -1 : 0;
+}
+function onSeg(p, q, r) {           // r (collinear with p,q) lies between p and q
+  return r.x >= Math.min(p.x, q.x) - EPS && r.x <= Math.max(p.x, q.x) + EPS &&
+         r.y >= Math.min(p.y, q.y) - EPS && r.y <= Math.max(p.y, q.y) + EPS;
+}
+// true if two segments cross, touch, or overlap anywhere except at a shared end point
+function segmentsConflict(p1, p2, p3, p4) {
+  const s13 = samePt(p1, p3), s14 = samePt(p1, p4), s23 = samePt(p2, p3), s24 = samePt(p2, p4);
+  const shared = s13 + s14 + s23 + s24;
+  if (shared >= 2) return true;                       // same segment twice
+  if (shared === 1) {                                 // share one end: only a problem if they overlap
+    let s, a, b;
+    if (s13)      { s = p1; a = p2; b = p4; }
+    else if (s14) { s = p1; a = p2; b = p3; }
+    else if (s23) { s = p2; a = p1; b = p4; }
+    else          { s = p2; a = p1; b = p3; }
+    if (orient(s, a, b) !== 0) return false;
+    return (a.x - s.x) * (b.x - s.x) + (a.y - s.y) * (b.y - s.y) > 0;
+  }
+  const d1 = orient(p3, p4, p1), d2 = orient(p3, p4, p2);
+  const d3 = orient(p1, p2, p3), d4 = orient(p1, p2, p4);
+  if (d1 * d2 < 0 && d3 * d4 < 0) return true;
+  if (d1 === 0 && onSeg(p3, p4, p1)) return true;
+  if (d2 === 0 && onSeg(p3, p4, p2)) return true;
+  if (d3 === 0 && onSeg(p1, p2, p3)) return true;
+  if (d4 === 0 && onSeg(p1, p2, p4)) return true;
+  return false;
+}
+// where two non-parallel segments cross each other strictly inside both (null otherwise)
+function segCrossing(p1, p2, p3, p4) {
+  const rx = p2.x - p1.x, ry = p2.y - p1.y, sx = p4.x - p3.x, sy = p4.y - p3.y;
+  const d = cross(rx, ry, sx, sy);
+  if (Math.abs(d) < EPS) return null;
+  const qx = p3.x - p1.x, qy = p3.y - p1.y;
+  const t = cross(qx, qy, sx, sy) / d, u = cross(qx, qy, rx, ry) / d;
+  if (t <= 1e-9 || t >= 1 - 1e-9 || u <= 1e-9 || u >= 1 - 1e-9) return null;
+  return { x: p1.x + t * rx, y: p1.y + t * ry };
+}
+function segmentFree(state, p, q, skipEdge = -1) {
+  const { points, edges } = state;
+  for (let i = 0; i < edges.length; i++) {
+    if (i === skipEdge) continue;
+    if (segmentsConflict(p, q, points[edges[i][0]], points[edges[i][1]])) return false;
+  }
+  return true;
+}
+function pointInPolygon(pt, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.y > pt.y) !== (b.y > pt.y)) {
+      const x = a.x + (pt.y - a.y) * (b.x - a.x) / (b.y - a.y);
+      if (pt.x < x) inside = !inside;
+    }
+  }
+  return inside;
+}
+function pointInTriangleStrict(p, a, b, c) {
+  const d1 = orient(a, b, p), d2 = orient(b, c, p), d3 = orient(c, a, p);
+  return (d1 > 0 && d2 > 0 && d3 > 0) || (d1 < 0 && d2 < 0 && d3 < 0);
+}
+function angleAt(p, q, r) {
+  const v1x = q.x - p.x, v1y = q.y - p.y, v2x = r.x - p.x, v2y = r.y - p.y;
+  const d = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y);
+  if (d === 0) return 0;
+  return Math.acos(Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / d)));
+}
+const minAngle = (a, b, c) => Math.min(angleAt(a, b, c), angleAt(b, c, a), angleAt(c, a, b));
+function shoelace(poly) {
+  let s = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    s += a.x * b.y - b.x * a.y;
+  }
+  return s / 2;
+}
+function gcd(a, b) { while (b) { [a, b] = [b, a % b]; } return a; }
+
+const rnd     = (a, b) => a + Math.random() * (b - a);
+const rndInt  = (a, b) => Math.floor(rnd(a, b + 1));
+const pick    = arr => arr[Math.floor(Math.random() * arr.length)];
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+/* =====================================================================
+   DRAWING STATE
+   { points:[{x,y}], edges:[[a,b,color]],     (color missing = default ink)
+     erased:[[p,q]]        lines the user erased — the randomizer never draws them again
+     kept:[shapeKey]       shapes the user created by erasing — the randomizer leaves their inside alone }
+   ===================================================================== */
+const makeState = (points, edges) => ({ points, edges, erased: [], kept: [] });
+const cloneState = s => ({
+  points: s.points.map(p => ({ x: p.x, y: p.y })),
+  edges:  s.edges.map(e => [e[0], e[1], e[2]]),
+  erased: (s.erased || []).slice(),
+  kept:   (s.kept || []).slice(),
+});
+const findPoint  = (s, p) => s.points.findIndex(q => samePt(q, p));
+const hasEdge    = (s, a, b) => s.edges.some(e => (e[0] === a && e[1] === b) || (e[0] === b && e[1] === a));
+const edgeIndex  = (s, a, b) => s.edges.findIndex(e => (e[0] === a && e[1] === b) || (e[0] === b && e[1] === a));
+const addEdge    = (s, a, b, color = inkColor) => { s.edges.push(a < b ? [a, b, color] : [b, a, color]); };
+const addPoint   = (s, p) => { s.points.push({ x: p.x, y: p.y }); return s.points.length - 1; };
+const edgeColor  = e => e[2] || INK;
+
+// a line with these two end points was erased by the user → the randomizer never draws it again
+const isErasedLine = (s, p, q) =>
+  (s.erased || []).some(([a, b]) => (samePt(a, p) && samePt(b, q)) || (samePt(a, q) && samePt(b, p)));
+
+// Faces (enclosed shapes) of the planar drawing. Inner faces have area > 0,
+// the outside has area <= 0.
+function computeFaces(state) {
+  const { points, edges } = state;
+  const n = points.length;
+  const adj = Array.from({ length: n }, () => []);
+  for (const [a, b] of edges) { adj[a].push(b); adj[b].push(a); }
+  for (let v = 0; v < n; v++) {
+    const ang = p => Math.atan2(points[p].y - points[v].y, points[p].x - points[v].x);
+    adj[v].sort((p, q) => ang(p) - ang(q));
+  }
+  const visited = new Set();
+  const key = (u, v) => u * n + v;
+  const faces = [];
+  for (const [a, b] of edges) for (const [u0, v0] of [[a, b], [b, a]]) {
+    if (visited.has(key(u0, v0))) continue;
+    let u = u0, v = v0;
+    const cycle = [];
+    while (!visited.has(key(u, v))) {
+      visited.add(key(u, v));
+      cycle.push(u);
+      const nb = adj[v];
+      const i = nb.indexOf(u);
+      const w = nb[(i - 1 + nb.length) % nb.length];
+      u = v; v = w;
+    }
+    const poly = cycle.map(i => points[i]);
+    faces.push({ cycle, poly, area: shoelace(poly) });
+  }
+  return faces;
+}
+const innerFaces = faces => faces.filter(f => f.area > 1e-6);
+const outerFaces = faces => faces.filter(f => f.area <= 1e-6);
+function isStraight(f, i) {        // vertex i of the face just sits on a straight line
+  const n = f.cycle.length;
+  return orient(f.poly[(i - 1 + n) % n], f.poly[i], f.poly[(i + 1) % n]) === 0;
+}
+function corners(f) { let c = 0; for (let i = 0; i < f.cycle.length; i++) if (!isStraight(f, i)) c++; return c; }
+function distinctCount(f) { return new Set(f.cycle).size; }
+// identity of a shape = the set of its corners (points sitting on a straight side don't count)
+function shapeKey(f) {
+  const ks = [];
+  for (let i = 0; i < f.cycle.length; i++) if (!isStraight(f, i)) ks.push(f.poly[i].x.toFixed(4) + ',' + f.poly[i].y.toFixed(4));
+  return ks.sort().join(';');
+}
+const isKept = (s, f) => (s.kept || []).includes(shapeKey(f));
+// shapes the randomizer is allowed to draw inside
+const workableFaces = s => innerFaces(computeFaces(s)).filter(f => !isKept(s, f));
+
+/* =====================================================================
+   RANDOM MOVES  (each returns { state, lines, label } or null)
+   New lines use the chosen ink; a line that gets split keeps its colour.
+   ===================================================================== */
+
+// Move A — one diagonal inside a shape that is not a triangle yet.
+function opDiagonal(base) {
+  const faces = workableFaces(base).filter(f => distinctCount(f) > 3);
+  if (!faces.length) return null;
+  shuffle(faces);
+  for (const f of faces) {
+    const n = f.cycle.length;
+    const cands = [];
+    for (let i = 0; i < n; i++) for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;               // neighbours around the cycle
+      const a = f.cycle[i], b = f.cycle[j];
+      if (a === b || hasEdge(base, a, b)) continue;
+      const pa = base.points[a], pb = base.points[b];
+      if (isErasedLine(base, pa, pb)) continue;
+      const mid = { x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2 };
+      if (!pointInPolygon(mid, f.poly)) continue;
+      if (!segmentFree(base, pa, pb)) continue;
+      const straight = isStraight(f, i) || isStraight(f, j); // prefer "finishing" a split side
+      cands.push({ a, b, score: (straight ? 2 : 0) + Math.random() });
+    }
+    if (cands.length) {
+      cands.sort((p, q) => q.score - p.score);
+      const s = cloneState(base);
+      addEdge(s, cands[0].a, cands[0].b);
+      return { state: s, lines: 1, label: '+1 line' };
+    }
+  }
+  return null;
+}
+
+// Move B — one line from a corner of a shape to its opposite side (splits the shape).
+function pointOnSide(pa, pb) {
+  const dx = pb.x - pa.x, dy = pb.y - pa.y;
+  if ([pa.x, pa.y, pb.x, pb.y].every(Number.isInteger)) {
+    const g = gcd(Math.abs(dx), Math.abs(dy));
+    if (g > 1 && Math.random() < 0.8) {                    // land on a grid intersection when possible
+      const k = rndInt(1, g - 1);
+      return { x: pa.x + dx / g * k, y: pa.y + dy / g * k };
+    }
+  }
+  const t = pick([0.5, 0.5, rnd(0.3, 0.7)]);
+  return { x: pa.x + dx * t, y: pa.y + dy * t };
+}
+function opSplit(base) {
+  const faces = workableFaces(base).filter(f => f.area > 0.6);
+  if (!faces.length) return null;
+  const total = faces.reduce((s, f) => s + f.area, 0);
+  for (let attempt = 0; attempt < 15; attempt++) {
+    let r = Math.random() * total, f = faces[faces.length - 1];   // bigger shapes are picked more often
+    for (const g of faces) { r -= g.area; if (r <= 0) { f = g; break; } }
+    const n = f.cycle.length;
+    const i = rndInt(0, n - 1), v = f.cycle[i], pv = base.points[v];
+    const sides = [];
+    for (let j = 0; j < n; j++) {
+      const k = (j + 1) % n;
+      if (j !== i && k !== i && f.cycle[j] !== v && f.cycle[k] !== v) sides.push(j);
+    }
+    if (!sides.length) continue;
+    const j = pick(sides), a = f.cycle[j], b = f.cycle[(j + 1) % n];
+    const pa = base.points[a], pb = base.points[b];
+    if (orient(pa, pb, pv) === 0) continue;
+    const m = pointOnSide(pa, pb);
+    if (findPoint(base, m) >= 0) continue;
+    if (isErasedLine(base, pv, m)) continue;
+    const mid = { x: (pv.x + m.x) / 2, y: (pv.y + m.y) / 2 };
+    if (!pointInPolygon(mid, f.poly)) continue;
+    const ei = edgeIndex(base, a, b);
+    if (ei < 0 || !segmentFree(base, pv, m, ei)) continue;
+    if (minAngle(pv, pa, m) < 0.12 || minAngle(pv, m, pb) < 0.12) continue;
+    const s = cloneState(base);
+    const sideColor = edgeColor(s.edges[ei]);
+    s.edges.splice(ei, 1);
+    const mi = addPoint(s, m);
+    addEdge(s, a, mi, sideColor); addEdge(s, mi, b, sideColor);   // the split side keeps its colour
+    addEdge(s, v, mi);                                             // the new line uses the chosen ink
+    return { state: s, lines: 1, label: '+1 line' };
+  }
+  return null;
+}
+
+// Move C — grow outward: a new point outside the outline joined by two lines (a new triangle).
+// If the chosen point is already part of the figure, only the missing lines are drawn (never one dangling line).
+function opGrow(base, accept = null, maxLen = 6) {
+  const faces = computeFaces(base);
+  const halfEdges = [];
+  for (const f of outerFaces(faces))
+    for (let i = 0; i < f.cycle.length; i++) halfEdges.push([f.cycle[i], f.cycle[(i + 1) % f.cycle.length]]);
+  if (!halfEdges.length) return null;
+  shuffle(halfEdges);
+  const tries = Math.min(halfEdges.length, 25);
+  for (let t = 0; t < tries; t++) {
+    const [u, v] = halfEdges[t];
+    const pu = base.points[u], pv = base.points[v];
+    const reach = Math.max(2, Math.min(maxLen, Math.ceil(dist(pu, pv) * 1.2)));
+    const minX = Math.floor(Math.min(pu.x, pv.x)) - reach, maxX = Math.ceil(Math.max(pu.x, pv.x)) + reach;
+    const minY = Math.floor(Math.min(pu.y, pv.y)) - reach, maxY = Math.ceil(Math.max(pu.y, pv.y)) + reach;
+    for (let k = 0; k < 30; k++) {
+      const p = { x: rndInt(minX, maxX), y: rndInt(minY, maxY) };
+      if (p.x < 0 || p.y < 0 || p.x > grid.w || p.y > grid.h) continue;          // stay on the page
+      if (cross(pv.x - pu.x, pv.y - pu.y, p.x - pu.x, p.y - pu.y) <= 0) continue; // must be on the outside
+      if (accept && !accept(p)) continue;
+      if (dist(p, pu) > maxLen || dist(p, pv) > maxLen) continue;
+      if (minAngle(pu, pv, p) < 0.35) continue;                                   // no needle-thin triangles
+      let pi = findPoint(base, p);
+      if (pi === u || pi === v) continue;
+      const eUP = pi >= 0 && hasEdge(base, u, pi), eVP = pi >= 0 && hasEdge(base, v, pi);
+      if (eUP && eVP) continue;
+      if ((!eUP && isErasedLine(base, pu, p)) || (!eVP && isErasedLine(base, pv, p))) continue;
+      if (!eUP && !segmentFree(base, pu, p)) continue;
+      if (!eVP && !segmentFree(base, pv, p)) continue;
+      if (base.points.some((q, qi) => qi !== u && qi !== v && qi !== pi && pointInTriangleStrict(q, pu, pv, p))) continue;
+      const s = cloneState(base);
+      if (pi < 0) pi = addPoint(s, p);
+      let lines = 0;
+      if (!eUP) { addEdge(s, u, pi); lines++; }
+      if (!eVP) { addEdge(s, v, pi); lines++; }
+      return { state: s, lines, label: `+${lines} line${lines > 1 ? 's' : ''}` };
+    }
+  }
+  return null;
+}
+
+// After erasing: merge points left in the middle of a straight line, drop unused points.
+function cleanup(s) {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let v = 0; v < s.points.length; v++) {
+      const inc = [];
+      s.edges.forEach((e, i) => { if (e[0] === v || e[1] === v) inc.push(i); });
+      if (inc.length !== 2) continue;
+      const e0 = s.edges[inc[0]], e1 = s.edges[inc[1]];
+      const a = e0[0] === v ? e0[1] : e0[0], b = e1[0] === v ? e1[1] : e1[0];
+      if (a === b || orient(s.points[a], s.points[v], s.points[b]) !== 0) continue;
+      if (!onSeg(s.points[a], s.points[b], s.points[v])) continue;
+      const color = edgeColor(e0);
+      s.edges.splice(Math.max(inc[0], inc[1]), 1);
+      s.edges.splice(Math.min(inc[0], inc[1]), 1);
+      if (!hasEdge(s, a, b)) addEdge(s, a, b, color);
+      changed = true;
+      break;
+    }
+  }
+  const used = new Array(s.points.length).fill(false);
+  for (const [a, b] of s.edges) { used[a] = used[b] = true; }
+  const map = [], pts = [];
+  s.points.forEach((p, i) => { if (used[i]) { map[i] = pts.length; pts.push(p); } });
+  s.points = pts;
+  s.edges = s.edges.map(([a, b, c]) => { a = map[a]; b = map[b]; return a < b ? [a, b, c] : [b, a, c]; });
+}
+
+/* =====================================================================
+   THE USER'S OWN LINE  — from P to Q, anywhere. Existing lines it crosses
+   get a point at the crossing; a line it ends on is split there; pieces
+   that already exist are not drawn twice. No ban applies to the user.
+   ===================================================================== */
+function insertUserLine(base, P, Q) {
+  const s = cloneState(base);
+  const L2 = (Q.x - P.x) ** 2 + (Q.y - P.y) ** 2;
+  const tOf = p => ((p.x - P.x) * (Q.x - P.x) + (p.y - P.y) * (Q.y - P.y)) / L2;
+  const stations = new Map();                       // point index → position along P→Q
+  const station = p => {
+    let i = findPoint(s, p);
+    if (i < 0) i = addPoint(s, p);
+    stations.set(i, tOf(s.points[i]));
+    return i;
+  };
+  station(P); station(Q);
+  base.points.forEach(p => { if (orient(P, Q, p) === 0 && onSeg(P, Q, p)) station(p); });     // points the line passes through
+  base.edges.forEach(([a, b]) => { const x = segCrossing(P, Q, base.points[a], base.points[b]); if (x) station(x); }); // crossings
+  // split every existing line that now has a station in its middle (pieces keep the line's colour)
+  const rebuilt = [];
+  for (const [a, b, c] of base.edges) {
+    const A = s.points[a], B = s.points[b];
+    const on = [...stations.keys()].filter(i => i !== a && i !== b && orient(A, B, s.points[i]) === 0 && onSeg(A, B, s.points[i]));
+    on.sort((i, j) => dist(A, s.points[i]) - dist(A, s.points[j]));
+    let prev = a;
+    for (const i of on) { rebuilt.push([prev, i, c]); prev = i; }
+    rebuilt.push([prev, b, c]);
+  }
+  s.edges = rebuilt.map(([a, b, c]) => (a < b ? [a, b, c] : [b, a, c]));
+  // the user's line itself, piece by piece between the stations, in the chosen ink
+  const order = [...stations.entries()].sort((p, q) => p[1] - q[1]).map(e => e[0]);
+  let lines = 0;
+  for (let k = 0; k + 1 < order.length; k++) {
+    if (!hasEdge(s, order[k], order[k + 1])) { addEdge(s, order[k], order[k + 1]); lines++; }
+  }
+  // the user may redraw what they erased: lift the randomizer's ban on anything that now exists
+  s.erased = s.erased.filter(([p, q]) =>
+    !s.edges.some(([a, b]) => (samePt(s.points[a], p) && samePt(s.points[b], q)) || (samePt(s.points[a], q) && samePt(s.points[b], p))));
+  return { state: s, lines };
+}
+
+/* =====================================================================
+   RANDOM DRAWING  — start with one triangle and keep attaching triangles,
+   staying inside a random wobbly "blob" so the result has a shape.
+   ===================================================================== */
+function firstTriangle(cx, cy) {
+  const tri = (a, b, c) => makeState([a, b, c], [[0, 1, inkColor], [1, 2, inkColor], [0, 2, inkColor]]);
+  for (let tries = 0; tries < 200; tries++) {
+    const a = { x: Math.round(cx + rnd(-1, 1)), y: Math.round(cy + rnd(-1, 1)) };
+    const b = { x: a.x + rndInt(-3, 3), y: a.y + rndInt(-3, 3) };
+    const c = { x: a.x + rndInt(-3, 3), y: a.y + rndInt(-3, 3) };
+    if (orient(a, b, c) === 0 || minAngle(a, b, c) < 0.45) continue;
+    if (![a, b, c].every(p => p.x >= 0 && p.y >= 0 && p.x <= grid.w && p.y <= grid.h)) continue;
+    return tri(a, b, c);
+  }
+  const x = Math.round(cx), y = Math.round(cy);
+  return tri({ x, y }, { x: x + 3, y }, { x: x + 1, y: y + 2 });
+}
+function generate(sizeChoice) {
+  const size = sizeChoice === 'random' ? pick(['small', 'medium', 'medium', 'big']) : sizeChoice;
+  const minDim = Math.min(grid.w, grid.h);
+  const r0 = minDim * { small: rnd(0.10, 0.16), medium: rnd(0.19, 0.27), big: rnd(0.30, 0.40) }[size];
+  const maxLen = { small: 3.5, medium: 5, big: 6.5 }[size];
+  // enough lines to roughly fill the blob (≈0.7 lines per square of area), capped for speed
+  const target = Math.min(240, Math.max(9, Math.round(Math.PI * r0 * r0 * rnd(0.55, 0.85))));
+
+  const cx = grid.w / 2 + rnd(-2, 2), cy = grid.h / 2 + rnd(-2, 2);
+  const harmonics = Array.from({ length: 3 }, (_, k) => ({ f: k + 2, amp: rnd(0.05, 0.18), ph: rnd(0, Math.PI * 2) }));
+  const stretch = rnd(0.75, 1.35), rot = rnd(0, Math.PI);
+  const inBlob = p => {
+    const dx = p.x - cx, dy = p.y - cy;
+    const x = (dx * Math.cos(rot) + dy * Math.sin(rot)) * stretch;
+    const y = (-dx * Math.sin(rot) + dy * Math.cos(rot)) / stretch;
+    const th = Math.atan2(y, x);
+    let r = r0;
+    for (const h of harmonics) r *= 1 + h.amp * Math.sin(h.f * th + h.ph);
+    return Math.hypot(x, y) <= r;
+  };
+  const accept = p => inBlob(p) || Math.random() < 0.03;
+
+  let state = firstTriangle(cx, cy);
+  let fails = 0;
+  while (state.edges.length < target && fails < 300) {
+    const r = Math.random();
+    let res;
+    if (r < 0.82)      res = opGrow(state, accept, maxLen);
+    else if (r < 0.9)  res = opDiagonal(state);
+    else               res = opSplit(state);
+    if (res) { state = res.state; fails = 0; } else fails++;
+  }
+  for (let i = 0; i < 30; i++) { const res = opDiagonal(state); if (!res) break; state = res.state; }
+  return state;
+}
+
+/* =====================================================================
+   VERSIONS  — a tree: "go back" = parent, "go further" = the child you
+   came from, History = every version ever made.
+   ===================================================================== */
+const versions = [];
+let currentId = -1;
+const current = () => versions[currentId].state;
+
+function commit(state, label) {
+  const parentId = currentId >= 0 ? currentId : null;
+  const v = { id: versions.length, parentId, state, label, nextId: null };
+  versions.push(v);
+  if (parentId !== null) versions[parentId].nextId = v.id;
+  currentId = v.id;
+  refresh();
+}
+function goBack() {
+  const v = versions[currentId];
+  if (v.parentId === null) return;
+  versions[v.parentId].nextId = v.id;
+  currentId = v.parentId;
+  refresh();
+}
+function goForward() {
+  const v = versions[currentId];
+  if (v.nextId === null) return;
+  currentId = v.nextId;
+  refresh();
+}
+function jumpTo(id) {
+  currentId = id;
+  const v = versions[id];
+  if (v.parentId !== null) versions[v.parentId].nextId = id;
+  refresh();
+}
+
+/* =====================================================================
+   ACTIONS
+   ===================================================================== */
+function newDrawing() {
+  hoverEdge = -1; lineStart = null;
+  commit(generate(document.getElementById('size').value), 'new drawing');
+}
+function addLines() {
+  const base = current();
+  if (!base.edges.length) {
+    commit(firstTriangle(grid.w / 2, grid.h / 2), '+3 lines');
+    return;
+  }
+  // shapes the randomizer left unfinished (not the ones the user made by erasing) get finished first
+  const hasNonTri = workableFaces(base).some(f => distinctCount(f) > 3);
+  const order = [];
+  if (hasNonTri && Math.random() < 0.75) order.push(opDiagonal);
+  if (Math.random() < 0.55) order.push(opGrow, opSplit, opDiagonal);
+  else                      order.push(opSplit, opGrow, opDiagonal);
+  let res = null;
+  for (const op of order) { res = op(base); if (res) break; }
+  if (!res) { flash('No room left for another line here'); return; }
+  commit(res.state, res.label);
+}
+function eraseEdge(ei) {
+  const base = current();
+  const s = cloneState(base);
+  const [a, b] = s.edges[ei];
+  const pa = { ...s.points[a] }, pb = { ...s.points[b] };
+  s.edges.splice(ei, 1);
+  cleanup(s);
+  // remember: the randomizer must not draw this line again …
+  s.erased.push([pa, pb]);
+  // … and the shape that opened up where it was is the user's — leave its inside alone
+  const mid = { x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2 };
+  const opened = innerFaces(computeFaces(s)).find(f => pointInPolygon(mid, f.poly));
+  if (opened) { const k = shapeKey(opened); if (!s.kept.includes(k)) s.kept.push(k); }
+  hoverEdge = -1;
+  commit(s, 'erased a line');
+}
+function drawUserLine(P, Q) {
+  const res = insertUserLine(current(), P, Q);
+  if (!res.lines) { flash('That line is already there'); return; }
+  commit(res.state, 'your line');
+}
+function recolorEdge(ei) {
+  const base = current();
+  if (edgeColor(base.edges[ei]) === inkColor) { flash('That line already has this colour'); return; }
+  const s = cloneState(base);
+  s.edges[ei][2] = inkColor;
+  hoverEdge = -1;
+  commit(s, 'recoloured a line');
+}
+
+/* =====================================================================
+   UI
+   ===================================================================== */
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const hintEl = document.getElementById('hint');
+const historyEl = document.getElementById('history');
+const SWATCHES = [INK, '#e03131', '#f08c00', '#f5c400', '#2f9e44', '#1c7ed6', '#7a3fd1'];
+let mode = 'none';          // 'none' | 'eraser' | 'line' | 'recolor'
+let hoverEdge = -1;         // eraser / recolor: line under the cursor
+let hoverPt = null;         // line mode: snapped point under the cursor
+let lineStart = null;       // line mode: first click
+let flashTimer = null;
+
+function resize() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  grid.w = Math.max(4, Math.floor(r.width / CELL));
+  grid.h = Math.max(4, Math.floor(r.height / CELL));
+  render();
+}
+const px = v => v * CELL + 0.5;
+
+// draw all lines of a state on a 2d context, grouped by colour
+function strokeEdges(g, state, toX, toY, width, skip = -1) {
+  const byColor = new Map();
+  state.edges.forEach((e, i) => {
+    if (i === skip) return;
+    const c = edgeColor(e);
+    if (!byColor.has(c)) byColor.set(c, []);
+    byColor.get(c).push(e);
+  });
+  g.lineCap = 'round'; g.lineJoin = 'round'; g.lineWidth = width;
+  for (const [c, list] of byColor) {
+    g.strokeStyle = c;
+    g.beginPath();
+    for (const [a, b] of list) {
+      g.moveTo(toX(state.points[a].x), toY(state.points[a].y));
+      g.lineTo(toX(state.points[b].x), toY(state.points[b].y));
+    }
+    g.stroke();
+  }
+}
+function render() {
+  const r = canvas.getBoundingClientRect();
+  const W = r.width, H = r.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#fbfaf4';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#cfe0f3';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += CELL) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H); }
+  for (let y = 0; y <= H; y += CELL) { ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); }
+  ctx.stroke();
+  if (currentId < 0) return;
+  const st = current();
+  const { points, edges } = st;
+  const highlight = (mode === 'eraser' || mode === 'recolor') && hoverEdge >= 0 && hoverEdge < edges.length;
+  strokeEdges(ctx, st, px, px, 2, highlight ? hoverEdge : -1);
+  if (highlight) {                                    // the line under the cursor: red for eraser, the new ink for recolor
+    const [a, b] = edges[hoverEdge];
+    ctx.strokeStyle = mode === 'eraser' ? '#e04545' : inkColor;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(px(points[a].x), px(points[a].y));
+    ctx.lineTo(px(points[b].x), px(points[b].y));
+    ctx.stroke();
+  }
+  if (mode === 'line') {
+    if (lineStart && hoverPt) {                       // preview of the line being drawn
+      ctx.strokeStyle = inkColor; ctx.lineWidth = 2; ctx.setLineDash([6, 5]);
+      ctx.beginPath(); ctx.moveTo(px(lineStart.x), px(lineStart.y)); ctx.lineTo(px(hoverPt.x), px(hoverPt.y)); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.fillStyle = inkColor;
+    if (lineStart) { ctx.beginPath(); ctx.arc(px(lineStart.x), px(lineStart.y), 5, 0, Math.PI * 2); ctx.fill(); }
+    if (hoverPt)   { ctx.beginPath(); ctx.arc(px(hoverPt.x), px(hoverPt.y), 4, 0, Math.PI * 2); ctx.fill(); }
+  }
+}
+function updateStatus() {
+  const st = current();
+  const faces = innerFaces(computeFaces(st));
+  const tris = faces.filter(f => corners(f) === 3).length;
+  const kept = faces.filter(f => corners(f) !== 3 && isKept(st, f)).length;
+  const other = faces.length - tris - kept;
+  statusEl.textContent =
+    `${st.edges.length} lines · ${tris} triangles` +
+    (other ? ` · ${other} not yet triangles` : '') +
+    (kept ? ` · ${kept} shape${kept > 1 ? 's' : ''} kept as you made ${kept > 1 ? 'them' : 'it'}` : '') +
+    ` · version ${currentId + 1} of ${versions.length}`;
+  document.getElementById('btnBack').disabled = versions[currentId].parentId === null;
+  document.getElementById('btnFwd').disabled = versions[currentId].nextId === null;
+}
+function refresh() { render(); updateStatus(); renderHistory(); }
+
+const modeHint = () =>
+  mode === 'eraser'  ? 'Eraser: click a line to erase it' :
+  mode === 'recolor' ? 'Recolor: pick an ink, then click a line to repaint it' :
+  mode === 'line'    ? (lineStart ? 'Now click where the line ends (Esc to cancel)' : 'Draw a line: click where it starts, then where it ends') : null;
+function showModeHint() {
+  const h = modeHint();
+  hintEl.textContent = h || '';
+  hintEl.classList.toggle('show', !!h);
+}
+function flash(msg) {
+  hintEl.textContent = msg;
+  hintEl.classList.add('show');
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(showModeHint, 1800);
+}
+function setMode(m) {
+  mode = (mode === m) ? 'none' : m;
+  hoverEdge = -1; hoverPt = null; lineStart = null;
+  canvas.classList.toggle('eraser', mode === 'eraser');
+  canvas.classList.toggle('line', mode === 'line');
+  canvas.classList.toggle('recolor', mode === 'recolor');
+  document.getElementById('btnEraser').classList.toggle('active', mode === 'eraser');
+  document.getElementById('btnLine').classList.toggle('active-line', mode === 'line');
+  document.getElementById('btnRecolor').classList.toggle('active-color', mode === 'recolor');
+  clearTimeout(flashTimer);
+  showModeHint();
+  render();
+}
+
+// Ink chooser: quick swatches + a free colour picker (the system colour wheel)
+const customInk = document.getElementById('customInk');
+function setInk(c) {
+  inkColor = c.toLowerCase();
+  customInk.value = inkColor;
+  document.querySelectorAll('.swatch').forEach(b => b.classList.toggle('selected', b.dataset.color === inkColor));
+  render();
+}
+(function buildSwatches() {
+  const box = document.getElementById('inkbox');
+  SWATCHES.forEach(c => {
+    const b = document.createElement('button');
+    b.className = 'swatch'; b.dataset.color = c; b.style.background = c;
+    b.title = c === INK ? 'black ink (default)' : c;
+    b.onclick = () => setInk(c);
+    box.insertBefore(b, customInk);
+  });
+  customInk.addEventListener('input', () => setInk(customInk.value));
+  setInk(INK);
+})();
+
+// History panel with thumbnails of every version
+function drawThumb(c, state) {
+  const g = c.getContext('2d');
+  g.fillStyle = '#fbfaf4'; g.fillRect(0, 0, c.width, c.height);
+  if (!state.edges.length) return;
+  const xs = state.points.map(p => p.x), ys = state.points.map(p => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const pad = 10;
+  const sc = Math.min((c.width - 2 * pad) / Math.max(1, maxX - minX), (c.height - 2 * pad) / Math.max(1, maxY - minY));
+  const ox = (c.width - (maxX - minX) * sc) / 2, oy = (c.height - (maxY - minY) * sc) / 2;
+  strokeEdges(g, state, x => ox + (x - minX) * sc, y => oy + (y - minY) * sc, 1.5);
+}
+function renderHistory() {
+  if (!historyEl.classList.contains('open')) return;
+  historyEl.innerHTML = '<h3>History — click any version to return to it</h3>';
+  for (let i = versions.length - 1; i >= 0; i--) {
+    const v = versions[i];
+    const item = document.createElement('div');
+    item.className = 'hist-item' + (i === currentId ? ' current' : '');
+    const c = document.createElement('canvas');
+    c.width = 240; c.height = 150;
+    drawThumb(c, v.state);
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerHTML = `<span>#${v.id + 1} · ${v.label}</span><span>${v.parentId === null ? '' : 'from #' + (v.parentId + 1)}</span>`;
+    item.append(c, meta);
+    item.onclick = () => jumpTo(v.id);
+    historyEl.appendChild(item);
+  }
+}
+function toggleHistory() {
+  historyEl.classList.toggle('open');
+  renderHistory();
+  resize();
+}
+
+// Pointer interaction (eraser, recolor, drawing a line)
+function pointerToCell(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left - 0.5) / CELL, y: (e.clientY - r.top - 0.5) / CELL };
+}
+function distToSegment(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+  let t = l2 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+function nearestEdge(pt, maxPx = 10) {
+  const { points, edges } = current();
+  let best = -1, bd = maxPx / CELL;
+  edges.forEach(([a, b], i) => { const d = distToSegment(pt, points[a], points[b]); if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+// snap a click to an existing point if it is close, otherwise to the nearest grid intersection
+function snapPoint(pt) {
+  const { points } = current();
+  let best = null, bd = 0.4;
+  for (const p of points) { const d = dist(p, pt); if (d < bd) { bd = d; best = p; } }
+  if (best) return { x: best.x, y: best.y };
+  return { x: Math.max(0, Math.min(grid.w, Math.round(pt.x))), y: Math.max(0, Math.min(grid.h, Math.round(pt.y))) };
+}
+canvas.addEventListener('pointermove', e => {
+  if (mode === 'eraser' || mode === 'recolor') {
+    const h = nearestEdge(pointerToCell(e));
+    if (h !== hoverEdge) { hoverEdge = h; render(); }
+  } else if (mode === 'line') {
+    const p = snapPoint(pointerToCell(e));
+    if (!hoverPt || !samePt(p, hoverPt)) { hoverPt = p; render(); }
+  }
+});
+canvas.addEventListener('pointerdown', e => {
+  if (mode === 'eraser' || mode === 'recolor') {
+    const h = nearestEdge(pointerToCell(e));
+    if (h >= 0) (mode === 'eraser' ? eraseEdge : recolorEdge)(h);
+  } else if (mode === 'line') {
+    const p = snapPoint(pointerToCell(e));
+    hoverPt = p;
+    if (!lineStart) { lineStart = p; showModeHint(); render(); return; }
+    if (samePt(p, lineStart)) { flash('Start and end are the same point — click somewhere else'); return; }
+    const start = lineStart; lineStart = null;
+    drawUserLine(start, p);
+    showModeHint();
+  }
+});
+canvas.addEventListener('pointerleave', () => {
+  if (hoverEdge >= 0 || hoverPt) { hoverEdge = -1; hoverPt = null; render(); }
+});
+
+// Buttons + shortcuts
+document.getElementById('btnNew').onclick = newDrawing;
+document.getElementById('btnAdd').onclick = addLines;
+document.getElementById('btnLine').onclick = () => setMode('line');
+document.getElementById('btnEraser').onclick = () => setMode('eraser');
+document.getElementById('btnRecolor').onclick = () => setMode('recolor');
+document.getElementById('btnBack').onclick = goBack;
+document.getElementById('btnFwd').onclick = goForward;
+document.getElementById('btnHistory').onclick = toggleHistory;
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? goForward() : goBack(); }
+  else if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); goForward(); }
+  else if (k === 'n') newDrawing();
+  else if (k === 'a') addLines();
+  else if (k === 'l') setMode('line');
+  else if (k === 'e') setMode('eraser');
+  else if (k === 'c') setMode('recolor');
+  else if (k === 'h') toggleHistory();
+  else if (k === 'escape') {
+    if (mode === 'line' && lineStart) { lineStart = null; showModeHint(); render(); }
+    else if (mode !== 'none') setMode(mode);
+  }
+});
+window.addEventListener('resize', resize);
+
+// Start: an empty page, then a first drawing
+resize();
+commit(makeState([], []), 'empty page');
+newDrawing();
+</script>
+</body>
+</html>

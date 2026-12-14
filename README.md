@@ -1,5 +1,5 @@
 # 2D Triangle
 
-A flat-page notebook for drawing triangles.
+Try it in the browser: https://valeriyaershenko2005-a11y.github.io/2D-Triangle/
 
-Open `2D Triangles Drawing.html` in a browser. Sketch a figure, add lines, erase, recolor the ink, and step back through each mark you made.
+A flat-page notebook for drawing triangles. Sketch a figure, add lines, erase, recolor the ink, and step back through each mark you made.
